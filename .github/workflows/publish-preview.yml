@@ -1,0 +1,52 @@
+name: Publish qualified developer preview
+on:
+  push:
+    branches: [main]
+    paths: ['VERSION']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-preview-1
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and verify the qualified archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat VERSION)" = "0.1.0-preview.1"
+          zip=10micron-emulator-0.1.0-preview.1.zip
+          python -B tools/build_candidate.py "$RUNNER_TEMP/$zip"
+          printf '%s  %s\n' cef54344d50ec7fafd65104566632aa23d50be628986b656581ef8951095c879 "$zip" > "$RUNNER_TEMP/SHA256SUMS"
+          cd "$RUNNER_TEMP"
+          sha256sum -c SHA256SUMS
+      - name: Publish prerelease and verify download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v0.1.0-preview.1
+          zip=10micron-emulator-0.1.0-preview.1.zip
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; verifying without replacing assets."
+          else
+            gh release create "$tag" "$RUNNER_TEMP/$zip" "$RUNNER_TEMP/SHA256SUMS" --target "$GITHUB_SHA" --title "10Micron Emulator 0.1.0-preview.1" --notes-file RELEASE-NOTES.md --prerelease
+          fi
+          mkdir -p "$RUNNER_TEMP/readback"
+          gh release download "$tag" --pattern "$zip" --pattern SHA256SUMS --dir "$RUNNER_TEMP/readback"
+          cd "$RUNNER_TEMP/readback"
+          cmp SHA256SUMS "$RUNNER_TEMP/SHA256SUMS"
+          sha256sum -c "$RUNNER_TEMP/SHA256SUMS"

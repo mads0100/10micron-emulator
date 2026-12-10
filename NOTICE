@@ -1,0 +1,21 @@
+10Micron Emulator
+Copyright 2026 the 10Micron Emulator project contributors
+
+Project-owned contributions are offered under the Apache License, Version 2.0.
+The license does not grant rights to third-party manuals, firmware, or software.
+
+Acknowledgements and compatibility references:
+- MountWizzard4 (https://github.com/mworion/MountWizzard4).
+  MountWizzard4 source carries the notice "Copyright (c) 2019-2026 mworion"
+  and is licensed under Apache-2.0. Its publicly available client source and
+  tests informed interoperability review. The optional harness imports separately
+  installed MW4 and PySide6; their implementations are not bundled.
+- 10Micron mount command protocol, including version 2.15.1, and LX200
+  protocol conventions informed the implemented command/reply interface.
+  No manufacturer manual, firmware, or proprietary software is included.
+- INDI 10Micron driver interoperability work informed selected synthetic
+  scenarios and protocol testing. No driver or native probe executable is included.
+
+This is an independent experimental simulator, not affiliated with or endorsed
+by the manufacturers or other projects named above. All modeled values and
+faults are synthetic and do not establish real-device behavior.
