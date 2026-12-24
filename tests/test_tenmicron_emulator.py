@@ -78,9 +78,9 @@ class ModelTests(unittest.TestCase):
 
     def test_tracking_clock_and_integer_boundary(self):
         self.model.state.tracking_end_seconds = 121
-        self.assertEqual(self.command(":Gmte#")[0], b"2#")
+        self.assertEqual(self.command(":Gmte#")[0], b"0002#")
         self.clock.advance(62)
-        self.assertEqual(self.command(":Gmte#")[0], b"0#")
+        self.assertEqual(self.command(":Gmte#")[0], b"0000#")
 
     def test_complete_is_physical_and_time_driven(self):
         self.assertEqual(self.command(":FLIP#"), (b"1", False))
@@ -158,6 +158,161 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(self.command(":Slms08#")[0], b"1")
         self.assertEqual(self.command(":Glmt#")[0], b"8#")
         self.assertEqual(self.command(":Slmt04#")[0], b"0")
+
+
+class TrackingEndTests(unittest.TestCase):
+    """One test per :Gmte# behavior; PROTOCOL.md says which are measured."""
+
+    def setUp(self):
+        self.clock = ManualClock()
+        self.model = TenMicronModel(self.clock.now)
+        self.state = self.model.state
+
+    def command(self, text):
+        return self.model.handle(text.encode())[0]
+
+    def minutes(self):
+        reply = self.command(":Gmte#")
+        self.assertRegex(reply, rb"^\d{4}#$")
+        return int(reply[:-1])
+
+    def test_counts_down_one_per_minute_while_tracking(self):
+        self.state.tracking_end_seconds = 83 * 60 + 30
+        readings = []
+        for _ in range(8):
+            readings.append(self.minutes())
+            self.clock.advance(60)
+        self.assertEqual(readings, [83, 82, 81, 80, 79, 78, 77, 76])
+
+    def test_reply_is_four_digits(self):
+        self.state.tracking_end_seconds = 83 * 60
+        self.assertEqual(self.command(":Gmte#"), b"0083#")
+
+    def test_parked_value_is_the_park_position_and_does_not_count(self):
+        self.state.tracking_end_seconds = 0
+        self.command(":hP#")
+        self.assertEqual(self.model.snapshot()["status"], 5)
+        self.assertEqual(self.minutes(), 83)
+        self.clock.advance(3600)
+        self.assertEqual(self.minutes(), 83)
+
+    def test_tracking_from_park_position_starts_at_the_parked_value(self):
+        self.command(":hP#")
+        self.command(":PO#")
+        self.command(":AP#")
+        self.clock.advance(7 * 60 + 1)
+        self.assertEqual(self.minutes(), 75)
+
+    def test_tracking_off_freezes_the_value(self):
+        self.state.tracking_end_seconds = 76 * 60 + 30
+        self.command(":AL#")
+        self.clock.advance(180)
+        self.assertEqual(self.minutes(), 76)
+        self.command(":STOP#")
+        self.clock.advance(180)
+        self.assertEqual(self.minutes(), 76)
+
+    def test_axis_move_with_tracking_off_changes_the_value_four_minutes_per_degree(self):
+        self.state.tracking_end_seconds = 83 * 60
+        self.state.ra_hours = 3.0
+        self.command(":AL#")
+        # 14.2 degrees of right ascension, away from the flip limit.
+        self.state.target_ra_hours = 3.0 + 14.2 / 15.0
+        self.command(":MS#")
+        self.assertEqual(self.minutes(), 139)
+        self.state.target_ra_hours = 3.0
+        self.command(":MS#")
+        self.assertEqual(self.minutes(), 83)
+
+    def test_repeating_the_same_goto_leaves_the_value(self):
+        self.state.tracking_end_seconds = 121
+        self.state.target_ra_hours = self.state.ra_hours
+        self.command(":MS#")
+        self.assertEqual(self.state.tracking_end_seconds, 121)
+
+    def test_goto_past_the_axis_range_lands_on_the_other_pier_side(self):
+        self.state.tracking_limit_degrees = 20
+        self.state.tracking_end_seconds = 10 * 60
+        self.state.ra_hours, self.state.target_ra_hours = 3.0, 2.0
+        self.command(":MS#")
+        self.assertEqual((self.minutes(), self.state.pier_side), (670, "E"))
+        self.state.target_ra_hours = 5.0
+        self.command(":MS#")
+        self.assertEqual((self.minutes(), self.state.pier_side), (130, "W"))
+
+    def test_value_never_exceeds_half_a_day_plus_the_limit(self):
+        self.state.tracking_limit_degrees = 20
+        for ra in (0.0, 5.5, 11.0, 16.5, 22.0, 3.0):
+            self.state.target_ra_hours = ra
+            self.command(":MS#")
+            self.assertTrue(0 <= self.minutes() <= 12 * 60 + 80)
+
+    def test_tracking_limit_moves_the_value_four_minutes_per_degree(self):
+        self.state.tracking_end_seconds = 100 * 60
+        self.assertEqual(self.command(":Slmt20#"), b"1")
+        self.assertEqual(self.minutes(), 100 + 4 * 16)
+        self.assertEqual(self.command(":Slmt10#"), b"1")
+        self.assertEqual(self.minutes(), 100 + 4 * 6)
+
+    def test_altitude_limits_do_not_change_the_value(self):
+        self.state.tracking_end_seconds = 139 * 60
+        self.state.alt_degrees = 10.0
+        for command in (":So+02#", ":Sh+02#", ":So-05#", ":Sh+90#"):
+            self.assertEqual(self.command(command), b"1")
+            self.assertEqual(self.minutes(), 139)
+
+    def test_unattended_flip_setting_does_not_change_the_parked_value(self):
+        self.command(":hP#")
+        before = self.minutes()
+        self.command(":Suaf1#")
+        self.assertEqual(self.minutes(), before)
+
+    def test_altitude_limit_commands_roundtrip_and_validate(self):
+        self.assertEqual((self.command(":Go#"), self.command(":Gh#")), (b"-05#", b"+90#"))
+        self.assertEqual(self.command(":So+02#"), b"1")
+        self.assertEqual(self.command(":Sh+80#"), b"1")
+        self.assertEqual((self.command(":Go#"), self.command(":Gh#")), (b"+02#", b"+80#"))
+        for command in (":So-06#", ":So+46#", ":Sh-01#", ":Sh+91#", ":So#", ":Sh+1x#"):
+            self.assertEqual(self.command(command), b"0", command)
+        self.assertEqual((self.state.low_limit_degrees, self.state.high_limit_degrees), (2, 80))
+
+    def test_altitude_query_reports_the_synthetic_altitude(self):
+        self.state.alt_degrees = 2.16
+        self.assertEqual(self.command(":GA#"), b"+02*09:36.0#")
+        self.state.alt_degrees = -0.5
+        self.assertEqual(self.command(":GA#"), b"-00*30:00.0#")
+
+    def test_tracking_stops_at_the_low_limit_while_the_value_stays_large(self):
+        self.state.tracking_end_seconds = 139 * 60 + 30
+        self.state.alt_degrees = 2.16 + 1.8 * 4 / 60
+        self.state.altitude_rate_degrees_per_hour = -1.8
+        self.assertEqual(self.command(":So+02#"), b"1")
+        self.clock.advance(3 * 60)
+        self.assertEqual((self.model.snapshot()["status"], self.minutes()), (0, 136))
+        self.clock.advance(10 * 60)
+        state = self.model.snapshot()
+        self.assertEqual(state["status"], 7)
+        # The stop comes 0.16 degrees above the limit, not at it.
+        self.assertAlmostEqual(state["alt_degrees"], 2.16, places=6)
+        self.assertEqual(self.minutes(), 135)
+        self.clock.advance(10 * 60)
+        self.assertEqual(self.minutes(), 135)
+
+    def test_tracking_does_not_restart_until_the_low_limit_is_lowered(self):
+        self.state.alt_degrees = 2.1
+        self.state.low_limit_degrees = 2
+        self.clock.advance(1)
+        self.assertEqual(self.model.snapshot()["status"], 7)
+        self.command(":AP#")
+        self.assertEqual(self.model.snapshot()["status"], 7)
+        self.assertEqual(self.command(":So+00#"), b"1")
+        self.command(":AP#")
+        self.assertEqual(self.model.snapshot()["status"], 0)
+
+    def test_default_limits_leave_tracking_alone(self):
+        self.clock.advance(3600)
+        state = self.model.snapshot()
+        self.assertEqual((state["status"], state["alt_degrees"]), (0, 45.0))
 
 
 class ServerTests(unittest.TestCase):
@@ -305,6 +460,8 @@ class ServerTests(unittest.TestCase):
     def test_wire_slew_and_flip_updates_pointing_frames(self):
         clock = ManualClock()
         server = TenMicronServer(TenMicronModel(clock.now))
+        # Mid-range axis position, so this slew stays on the starting pier side.
+        server.model.state.tracking_end_seconds = 300 * 60
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:

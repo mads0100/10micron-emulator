@@ -24,6 +24,10 @@ from typing import Callable, Optional
 SIDEREAL_DAY_SECONDS = 86164.0905
 CONTROLLER_HOURS_TO_UTC = 5
 UNIX_EPOCH_JULIAN_DATE = 2440587.5
+# One degree of right-ascension axis travel is four minutes of tracking.
+# Measured on one GM2000HPS (firmware 3.1.16); see PROTOCOL.md.
+SECONDS_PER_AXIS_DEGREE = 240.0
+HALF_TURN_SECONDS = 180.0 * SECONDS_PER_AXIS_DEGREE
 
 
 def format_degrees(value: float) -> str:
@@ -63,7 +67,21 @@ class ControllerState:
     tracking_limit_degrees: int = 4
     unattended_flip: int = 0
     target_side: int = 2
+    # What-if time to the flip limit from the present axis position.  It is
+    # the model's right-ascension axis angle, four minutes per degree, and it
+    # stays directly settable for fixtures.
     tracking_end_seconds: float = 711.0 * 60.0
+    # Fixture value for the park position (the single measured park reading).
+    park_tracking_end_seconds: float = 83.0 * 60.0
+    low_limit_degrees: int = -5
+    high_limit_degrees: int = 90
+    # Fixture: altitude change of the target while tracking.  There is no sky
+    # model; a negative rate makes the target sink toward the low limit.
+    altitude_rate_degrees_per_hour: float = 0.0
+    # Tracking stopped this far above the low limit in the one measurement.
+    low_limit_stop_margin_degrees: float = 0.16
+    # Assumption: the status after that stop was not reported.
+    low_limit_stop_status: int = 7
     latitude_degrees: float = 0.0
     longitude_degrees: float = 0.0
     temperature_c: float = 8.5
@@ -121,7 +139,23 @@ class TenMicronModel:
         s = self.state
         if s.status == 0:
             s.julian_date += elapsed / 86400.0
-            s.tracking_end_seconds = max(0.0, s.tracking_end_seconds - elapsed)
+            tracked = elapsed
+            if s.operation_started is None:
+                # The altitude limits are independent of :Gmte#: tracking
+                # stops at the low limit while the flip-limit time is large.
+                floor = self._low_limit_stop_altitude()
+                rate = s.altitude_rate_degrees_per_hour / 3600.0
+                if s.alt_degrees <= floor:
+                    tracked = 0.0
+                elif rate < 0:
+                    tracked = min(elapsed, (s.alt_degrees - floor) / -rate)
+                s.alt_degrees += rate * tracked
+                if tracked < elapsed:
+                    s.alt_degrees = min(s.alt_degrees, floor)
+                    s.status = s.low_limit_stop_status
+                    self.logger({"kind": "physical", "event": "low_limit_tracking_stop",
+                                 "state": asdict(s)})
+            s.tracking_end_seconds = max(0.0, s.tracking_end_seconds - tracked)
         if s.operation_started is None or s.scenario == "stall":
             return
         age = now - s.operation_started
@@ -147,6 +181,25 @@ class TenMicronModel:
         s.operation_started = None
         s.operation_target_pier = None
         self.logger({"kind": "physical", "event": "operation_finished", "state": asdict(s)})
+
+    def _low_limit_stop_altitude(self) -> float:
+        s = self.state
+        return s.low_limit_degrees + s.low_limit_stop_margin_degrees
+
+    def _move_axis(self, seconds: float) -> None:
+        """Shift the what-if flip-limit time by an axis movement.
+
+        Assumption: a position past either end of the axis range is reached
+        on the other pier side, half a turn away.  Which side real firmware
+        prefers where both are possible is not modeled.
+        """
+        s = self.state
+        value = s.tracking_end_seconds + seconds
+        longest = HALF_TURN_SECONDS + s.tracking_limit_degrees * SECONDS_PER_AXIS_DEGREE
+        if value < 0 or value > longest:
+            value += HALF_TURN_SECONDS if value < 0 else -HALF_TURN_SECONDS
+            s.pier_side = "E" if s.pier_side == "W" else "W"
+        s.tracking_end_seconds = min(max(value, 0.0), longest)
 
     def handle(self, command: bytes) -> tuple[Optional[bytes], bool]:
         """Return (reply, close_connection). None means deliberately no reply."""
@@ -258,8 +311,36 @@ class TenMicronModel:
             if text == ":Glmt#":
                 return f"{s.tracking_limit_degrees}#".encode(), False
             if text == ":Gmte#":
-                # Native command is integer minutes; truncation is intentional.
-                return f"{int(s.tracking_end_seconds // 60)}#".encode(), False
+                # Whole minutes, four digits.  Rounding down is an assumption.
+                # The value is reported in every state, parked included, and
+                # takes no account of the altitude limits.
+                return f"{int(s.tracking_end_seconds // 60):04d}#".encode(), False
+            if text == ":GA#":
+                tenths = round(abs(s.alt_degrees) * 36000)
+                degrees, remainder = divmod(tenths, 36000)
+                minutes, seconds = divmod(remainder, 600)
+                sign = "-" if s.alt_degrees < 0 else "+"
+                return f"{sign}{degrees:02d}*{minutes:02d}:{seconds / 10:04.1f}#".encode(), False
+            if text == ":Go#":
+                return f"{s.low_limit_degrees:+03d}#".encode(), False
+            if text == ":Gh#":
+                return f"{s.high_limit_degrees:+03d}#".encode(), False
+            if text.startswith((":So", ":Sh")):
+                match = re.fullmatch(r":S([oh])([+-]?\d{1,2})#", text)
+                if not match:
+                    return b"0", False
+                value = int(match.group(2))
+                if match.group(1) == "o":
+                    if not -5 <= value <= 45:
+                        return b"0", False
+                    s.low_limit_degrees = value
+                else:
+                    # Stored only: no effect on :Gmte# (measured) and no
+                    # tracking stop at the high limit (not measured).
+                    if not 0 <= value <= 90:
+                        return b"0", False
+                    s.high_limit_degrees = value
+                return b"1", False
             if text == ":Guaf#":
                 return str(s.unattended_flip).encode(), False
             if text == ":GTsid#":
@@ -269,12 +350,18 @@ class TenMicronModel:
                 if not 0 <= value <= 30:
                     return b"0", False
                 s.slew_limit_degrees = value
-                s.tracking_limit_degrees = max(value, s.tracking_limit_degrees)
+                if value > s.tracking_limit_degrees:
+                    s.tracking_end_seconds += (value - s.tracking_limit_degrees) * SECONDS_PER_AXIS_DEGREE
+                    s.tracking_limit_degrees = value
                 return b"1", False
             if text.startswith(":Slmt") and text.endswith("#"):
                 value = int(text[5:-1])
                 if not 1 <= value <= 30 or value < s.slew_limit_degrees:
                     return b"0", False
+                # The count runs to the flip-limit angle, so moving that
+                # angle moves the value by four minutes per degree.
+                s.tracking_end_seconds = max(0.0, s.tracking_end_seconds +
+                                             (value - s.tracking_limit_degrees) * SECONDS_PER_AXIS_DEGREE)
                 s.tracking_limit_degrees = value
                 return b"1", False
             if text.startswith(":Suaf") and text.endswith("#"):
@@ -298,6 +385,10 @@ class TenMicronModel:
             if text in {":MS#", ":MSfs2#"}:
                 # A same-pointing target-establishment slew settles immediately
                 # in this model; it is distinct from native flip behavior.
+                # The value follows the axis: one hour of right ascension
+                # eastward is 15 degrees further from the flip limit.
+                delta_hours = (s.target_ra_hours - s.ra_hours + 12.0) % 24.0 - 12.0
+                self._move_axis(delta_hours * 15.0 * SECONDS_PER_AXIS_DEGREE)
                 s.ra_hours, s.dec_degrees = s.target_ra_hours, s.target_dec_degrees
                 s.status, s.slew_or_settling = 0, 0
                 return b"0", False
@@ -320,13 +411,18 @@ class TenMicronModel:
             if text == ":hP#":
                 s.operation_started = None
                 s.status, s.slew_or_settling = 5, 0  # synthetic immediate park
+                # Parked, the value is the park position's own what-if time.
+                # It is not zero and it does not count down.
+                s.tracking_end_seconds = s.park_tracking_end_seconds
                 return b"", False
             if text == ":PO#":
                 if s.status == 5:
                     s.status, s.slew_or_settling = 7, 0  # synthetic unpark, tracking off
                 return b"", False
             if text == ":AP#":
-                if s.status != 5:
+                # Tracking does not restart while the target is at the low
+                # limit; the limit has to be lowered first.
+                if s.status != 5 and s.alt_degrees > self._low_limit_stop_altitude():
                     s.status = 0
                 return b"", False
             if text == ":AL#":
