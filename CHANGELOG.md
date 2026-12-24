@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- `:Gmte#` follows a published measurement on one GM2000HPS (firmware 3.1.16): time to the flip limit only, four digits, a what-if value when parked or with tracking off, four minutes per degree of right-ascension axis travel. [PROTOCOL.md](PROTOCOL.md) separates measured, stated and assumed behavior.
+- A goto now moves the value with the change in right ascension and can land on the other pier side. Parking sets the value to a fixture value for the park position. Changing the tracking limit moves the value.
+- New: altitude limits (`:Go#`, `:Gh#`, `:So…#`, `:Sh…#`) and `:GA#`. Tracking stops by itself at the low limit and `:AP#` does not restart it there.
+- The released 0.1.0-preview.1 archive is unchanged. A release of this state needs a new version and archive checksum.
+
 ## 0.1.0-preview.1
 
 - Initial standalone developer preview with a standard-library TCP simulator, simplified controller state, deterministic fault scenarios and protocol coverage documentation.

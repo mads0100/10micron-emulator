@@ -30,7 +30,7 @@ The MW4 4.0.0b33 desktop settings present 3490/3492. A desktop experiment requir
 | --- | --- | --- |
 | `:GVP#`, `:GVN#`, `:GVZ#`, `:GVD#`, `:GVT#` | Synthetic | Configurable identity and fixed synthetic firmware date/time. |
 | `:Gt#`, `:Gg#`, `:Gev#`, `:GRTMP#`, `:GRPRS#` | Synthetic | Configurable site/weather, fixed elevation; no sensor or GPS input. |
-| `:Ginfo#`, `:Gmte#`, `:GTsid#`, `:Glms#`, `:Glmt#`, `:Guaf#` | Basic | In-memory status, timing and limits; not an astronomical tracking model. |
+| `:Ginfo#`, `:Gmte#`, `:GTsid#`, `:Glms#`, `:Glmt#`, `:Guaf#`, `:Go#`, `:Gh#`, `:GA#` | Basic | In-memory status, timing and limits; not an astronomical tracking model. `:Gmte#` follows one published measurement, see PROTOCOL.md. |
 | `:Sr...#`, `:Sd...#`, `:MS#`, `:MSfs2#`, `:FLIP#` | Behavioral | Range-checked synthetic target; immediate basic slew; deterministic timed flip/fault model. |
 | `:hP#`, `:PO#`, `:AP#`, `:AL#`, `:STOP#` | Basic | Immediate synthetic park/tracking/stop changes; no physical interlocks or mechanical timing. |
 | `:GS#`, `:GDUT#`, `:TLESCK#`, `:GaE#` | Synthetic | Fixed sidereal time/UT1 and no-satellite state; encoder-like values and zero errors are placeholders, not measurements. |
